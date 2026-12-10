@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PS4 Viewer</title>
+<style>
+  :root { --bg:#14171c; --panel:#1d2128; --line:#2c323c; --text:#e6e9ee; --dim:#8b94a3; --ok:#4cc38a; --bad:#e5636b; --warn:#e3b341; color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--text); font: 15px/1.4 "Segoe UI", system-ui, sans-serif; display: grid; grid-template-rows: auto 1fr; }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  h1 { font-size: 16px; font-weight: 600; margin: 0 8px 0 0; }
+  #dot { width: 10px; height: 10px; border-radius: 50%; background: var(--dim); }
+  #status { color: var(--dim); min-width: 12ch; }
+  .spacer { flex: 1; }
+  button { background: #2b3340; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 7px 14px; font: inherit; cursor: pointer; }
+  button:hover { background: #343d4d; } button:focus-visible { outline: 2px solid #6aa5ff; outline-offset: 2px; }
+  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
+  dialog::backdrop { background: rgba(0,0,0,.6); }
+  input { width: 100%; margin-top: 4px; padding: 7px 9px; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; font: inherit; }
+  button.primary { background: #2f6fed; border-color: #2f6fed; } button.primary:hover { background: #4682f5; }
+  main { position: relative; display: grid; place-items: center; min-height: 0; padding: 12px; }
+  canvas { max-width: 100%; max-height: 100%; background: #000; border-radius: 4px; aspect-ratio: 16/9; }
+  #diag { position: absolute; right: 24px; top: 24px; background: rgba(20,23,28,.92); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; font: 13px/1.6 Consolas, monospace; display: none; }
+  #diag.show { display: block; } #diag span { color: var(--dim); display: inline-block; min-width: 11ch; }
+  #msg { position: absolute; color: var(--dim); text-align: center; max-width: 44ch; pointer-events: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>PS4 Viewer</h1>
+  <span id="dot"></span><span id="status">Starting…</span>
+  <span class="spacer"></span>
+  <button id="btnSetup">Setup PS4</button>
+  <button id="btnDiag" aria-pressed="false">Diagnostics</button>
+  <button id="btnDisc" disabled>Disconnect</button>
+  <button id="btnConn" class="primary">Connect</button>
+</header>
+<main>
+  <canvas id="cv" width="640" height="360"></canvas>
+  <div id="msg">Press Connect to start the stream.</div>
+  <div id="diag" role="status"></div>
+</main>
+<dialog id="dlg">
+  <form method="dialog" id="frm" style="display:grid;gap:10px;min-width:300px">
+    <strong>Link your PS4</strong>
+    <span style="color:var(--dim)">On the PS4: Settings &gt; Remote Play Connection Settings &gt; Add Device. It shows an 8-digit code.</span>
+    <label>PS4 IP address<br><input id="fIp" placeholder="192.168.1.20" autocomplete="off" required></label>
+    <label>8-digit code<br><input id="fPin" inputmode="numeric" maxlength="8" pattern="[0-9]{8}" autocomplete="off" required></label>
+    <label>PSN AccountID (base64)<br><input id="fAcc" autocomplete="off" required></label>
+    <div style="display:flex;gap:8px;justify-content:flex-end"><button type="button" id="fCancel">Cancel</button><button class="primary" id="fOk">Register</button></div>
+  </form>
+</dialog>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const cv = $("cv"), ctx2d = cv.getContext("2d", { alpha: false, desynchronized: true });
+let ws, vdec, adec, ac, nextAudio = 0, cfgCodec = "", needKey = true, vts = 0, ats = 0, audioFrameUs = 10000;
+const st = { fps: 0, fpsCount: 0, kbps: 0, bytes: 0, dropped: 0, res: "-", lastMsg: "", audio: "-" };
+let pending = null;
+
+function setStatus(state, text) {
+  $("status").textContent = text;
+  $("dot").style.background = state === "connected" ? "var(--ok)" : state === "error" ? "var(--bad)" : state === "connecting" ? "var(--warn)" : "var(--dim)";
+  $("btnConn").disabled = state === "connecting" || state === "connected";
+  $("btnDisc").disabled = !(state === "connecting" || state === "connected");
+  $("msg").style.display = state === "connected" ? "none" : "block";
+  if (state !== "connected") $("msg").textContent = text;
+  st.lastMsg = text;
+}
+if (!("VideoDecoder" in window) || !("AudioDecoder" in window)) {
+  setStatus("error", "This browser lacks WebCodecs. Use current Chrome or Edge.");
+  $("btnConn").disabled = true;
+}
+
+function resetDecoders() {
+  try { vdec && vdec.state !== "closed" && vdec.close(); } catch (e) {}
+  try { adec && adec.state !== "closed" && adec.close(); } catch (e) {}
+  vdec = adec = null; cfgCodec = ""; needKey = true; vts = ats = 0;
+}
+function initVideo(codec) {
+  vdec = new VideoDecoder({
+    output: f => { if (pending) { pending.close(); st.dropped++; } pending = f; st.fpsCount++; },
+    error: e => { st.lastMsg = "video decoder: " + e.message; needKey = true; cfgCodec = ""; }
+  });
+  vdec.configure({ codec, optimizeForLatency: true, hardwareAcceleration: "no-preference" });
+  cfgCodec = codec;
+}
+function initAudio(ch, rate) {
+  adec = new AudioDecoder({ output: playAudio, error: e => { st.lastMsg = "audio decoder: " + e.message; } });
+  adec.configure({ codec: "opus", sampleRate: rate, numberOfChannels: ch });
+  st.audio = ch + "ch " + rate + "Hz";
+}
+function playAudio(ad) {
+  if (!ac) { ad.close(); return; }
+  const n = ad.numberOfFrames, ch = ad.numberOfChannels, buf = ac.createBuffer(ch, n, ad.sampleRate), tmp = new Float32Array(n);
+  for (let c = 0; c < ch; c++) { ad.copyTo(tmp, { planeIndex: c, format: "f32-planar" }); buf.copyToChannel(tmp, c); }
+  ad.close();
+  const src = ac.createBufferSource(); src.buffer = buf; src.connect(ac.destination);
+  const now = ac.currentTime;
+  if (nextAudio < now + 0.01 || nextAudio > now + 0.35) nextAudio = now + 0.08;  // re-sync on underrun/drift
+  src.start(nextAudio); nextAudio += buf.duration;
+}
+
+function scanNals(u8) {  // find Annex-B NAL types
+  const out = [];
+  for (let i = 0; i + 3 < u8.length; i++)
+    if (u8[i] === 0 && u8[i + 1] === 0 && u8[i + 2] === 1) { out.push({ type: u8[i + 3] & 31, at: i + 3 }); i += 2; }
+  return out;
+}
+const hex2 = n => n.toString(16).padStart(2, "0");
+function onVideo(u8) {
+  st.bytes += u8.length;
+  const nals = scanNals(u8), sps = nals.find(n => n.type === 7), key = nals.some(n => n.type === 5);
+  if (!vdec || vdec.state === "closed") {
+    if (!sps) return;
+    initVideo("avc1." + hex2(u8[sps.at + 1]) + hex2(u8[sps.at + 2]) + hex2(u8[sps.at + 3]));
+  }
+  if (needKey) { if (!key) return; needKey = false; }
+  if (vdec.decodeQueueSize > 8) { needKey = true; st.dropped++; return; }  // decoder behind: skip to next keyframe
+  vdec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: vts, data: u8 }));
+  vts += 33333;
+}
+function onAudio(u8) {
+  if (!adec || adec.state === "closed") return;
+  adec.decode(new EncodedAudioChunk({ type: "key", timestamp: ats, data: u8 })); ats += audioFrameUs;
+}
+
+function draw() {
+  if (pending) {
+    const f = pending; pending = null;
+    if (cv.width !== f.displayWidth || cv.height !== f.displayHeight) { cv.width = f.displayWidth; cv.height = f.displayHeight; st.res = f.displayWidth + "x" + f.displayHeight; }
+    ctx2d.drawImage(f, 0, 0); f.close();
+  }
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+setInterval(() => {
+  st.fps = st.fpsCount; st.fpsCount = 0; st.kbps = Math.round(st.bytes * 8 / 1000); st.bytes = 0;
+  $("diag").innerHTML = [["FPS", st.fps], ["Resolution", st.res], ["Bitrate", st.kbps + " kbps"], ["Dropped", st.dropped],
+    ["Codec", cfgCodec || "-"], ["Audio", st.audio], ["Decode queue", vdec ? vdec.decodeQueueSize : 0], ["Socket", ws ? ["connecting","open","closing","closed"][ws.readyState] : "-"],
+    ["Last message", st.lastMsg]].map(([k, v]) => "<div><span>" + k + "</span>" + String(v).replace(/</g, "&lt;") + "</div>").join("");
+}, 1000);
+
+function openSocket() {
+  ws = new WebSocket("ws://" + location.host + "/ws"); ws.binaryType = "arraybuffer";
+  ws.onopen = () => { setStatus("idle", "Ready"); clearInterval(window.__ka); window.__ka = setInterval(() => { if (ws.readyState === 1) ws.send("{\"cmd\":\"ping\"}"); }, 10000); };
+  ws.onclose = () => { setStatus("error", "Server connection lost. Retrying…"); setTimeout(openSocket, 1500); };
+  ws.onmessage = ev => {
+    if (typeof ev.data === "string") { const m = JSON.parse(ev.data); if (m.t === "state") { if (m.state === "connecting") { resetDecoders(); } setStatus(m.state, m.msg); } return; }
+    const u8 = new Uint8Array(ev.data), body = u8.subarray(1);
+    if (u8[0] === 1) onVideo(body);
+    else if (u8[0] === 2) { const ch = u8[1], rate = (u8[2] << 16) | (u8[3] << 8) | u8[4], fs = (u8[5] << 8) | u8[6]; audioFrameUs = Math.round(fs * 1e6 / rate); if (adec) try { adec.close(); } catch (e) {} initAudio(ch, rate); }
+    else if (u8[0] === 3) onAudio(body);
+  };
+}
+$("btnConn").onclick = () => {
+  if (!ac) ac = new AudioContext({ latencyHint: "interactive" });  // needs this click to start
+  ac.resume(); nextAudio = 0; st.dropped = 0;
+  ws.send(JSON.stringify({ cmd: "connect" })); setStatus("connecting", "Connecting to PS4…");
+};
+$("btnDisc").onclick = () => ws.send(JSON.stringify({ cmd: "disconnect" }));
+$("btnDiag").onclick = e => { const on = $("diag").classList.toggle("show"); e.currentTarget.setAttribute("aria-pressed", on); };
+$("btnSetup").onclick = () => $("dlg").showModal();
+$("fCancel").onclick = () => $("dlg").close();
+$("frm").onsubmit = e => {
+  e.preventDefault();
+  ws.send(JSON.stringify({ cmd: "register", host: $("fIp").value.trim(), pin: $("fPin").value.trim(), account: $("fAcc").value.trim() }));
+  $("fPin").value = ""; $("dlg").close(); setStatus("connecting", "Registering with PS4…");
+};
+openSocket();
+</script>
+</body>
+</html>

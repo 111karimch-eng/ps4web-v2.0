@@ -1,0 +1,22 @@
+# Builds ps4web.exe on GitHub's free Windows runner, so your old PC needs no compiler and no extra disk space.
+name: build-windows
+on: { workflow_dispatch: {}, push: { branches: [main] } }
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.10" }
+      - name: Python deps for Chiaki's protobuf step
+        run: pip install protobuf==3.20.3 grpcio-tools==1.48.2
+      - name: Fetch Chiaki v2.2.0 (with submodules)
+        run: git clone --recursive --branch v2.2.0 https://github.com/thestr4ng3r/chiaki.git third_party/chiaki
+      - name: OpenSSL (static)
+        run: vcpkg install openssl:x64-windows-static
+      - name: Configure
+        run: cmake -S . -B build -A x64 -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static
+      - name: Build
+        run: cmake --build build --config Release --target ps4web
+      - uses: actions/upload-artifact@v4
+        with: { name: ps4web-windows-x64, path: build/Release }
